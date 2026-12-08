@@ -554,7 +554,7 @@ def test_rtol_classifier(reg_alpha, rtol, expected_acc, expected_roc):
     # NOTE: AUROC values less than 0.50 (worse than random guessing)
     # are typical for this choice of parameters.
     # See https://github.com/lanl/GFDL/pull/157/changes#r4648290534.
-    (None, 1e-15, 0.12777777777777777, 0.4983740449299509),
+    (None, 1e-15, 0.12777777777777777, 0.4982729670305482),
     (None, 1e-3, 0.9583333333333334, 0.9916851451257197),
 ])
 def test_rtol_ensemble(reg_alpha, rtol, expected_acc, expected_roc):
@@ -918,6 +918,7 @@ def test_gh_136_classifiers_partial_fit(hidden_layer_sizes, classifier):
 
 
 @skip_if_array_api_compat_not_configured
+@pytest.mark.parametrize("estimator", [GFDLClassifier, EnsembleGFDLClassifier])
 @pytest.mark.parametrize(
         "reg_alpha, hidden_layer_sizes, activation, weight_scheme, direct_links",
         [
@@ -937,7 +938,8 @@ def test_gh_136_classifiers_partial_fit(hidden_layer_sizes, classifier):
     "array_namespace, device_name, dtype_name",
     yield_namespace_device_dtype_combinations(),
 )
-def test_xp_classifier_fit(hidden_layer_sizes,
+def test_xp_classifier_fit(estimator,
+                           hidden_layer_sizes,
                            direct_links,
                            activation,
                            weight_scheme,
@@ -954,7 +956,6 @@ def test_xp_classifier_fit(hidden_layer_sizes,
     xp, device = _array_api_for_tests(array_namespace, device_name, dtype_name)
 
     atol = _atol_for_type(dtype_name) * 10
-    estimator = GFDLClassifier
 
     X, y = make_classification(n_samples=500, n_features=20,
         n_informative=5, n_classes=n_classes, random_state=0,
@@ -962,15 +963,20 @@ def test_xp_classifier_fit(hidden_layer_sizes,
     X = X.astype(dtype_name, copy=False)
     X_xp = xp.asarray(X, device=device)
 
+    kwargs = {
+        "reg_alpha": reg_alpha,
+        "hidden_layer_sizes": hidden_layer_sizes,
+        "activation": activation,
+        "weight_scheme": weight_scheme,
+        "seed": 0,
+    }
+    if estimator is GFDLClassifier:
+        kwargs["direct_links"] = direct_links
+    else:
+        kwargs["voting"] = "soft"
+
     # NumPy .fit
-    est = estimator(
-        reg_alpha=reg_alpha,
-        hidden_layer_sizes=hidden_layer_sizes,
-        activation=activation,
-        weight_scheme=weight_scheme,
-        direct_links=direct_links,
-        seed=0,
-    )
+    est = estimator(**kwargs)
     with config_context(array_api_dispatch=False):
         est.fit(X, y)
 
@@ -1011,15 +1017,19 @@ def test_xp_classifier_fit(hidden_layer_sizes,
 
 
 @skip_if_array_api_compat_not_configured
+@pytest.mark.parametrize("estimator", [GFDLClassifier, EnsembleGFDLClassifier])
 @pytest.mark.parametrize("reg_alpha", [None, 2])
 @pytest.mark.parametrize("hidden_layer_sizes", [(10,), (10, 10)])
+@pytest.mark.parametrize("direct_links", [True, False])
 @pytest.mark.parametrize("n_classes", [2, 5])
 @pytest.mark.parametrize(
     "array_namespace, device_name, dtype_name",
     yield_namespace_device_dtype_combinations(),
 )
-def test_xp_classifier_partial_fit(hidden_layer_sizes,
+def test_xp_classifier_partial_fit(estimator,
+                                   hidden_layer_sizes,
                                    reg_alpha,
+                                   direct_links,
                                    n_classes,
                                    array_namespace,
                                    device_name,
@@ -1040,9 +1050,12 @@ def test_xp_classifier_partial_fit(hidden_layer_sizes,
     params = {
         "reg_alpha": reg_alpha,
         "hidden_layer_sizes": hidden_layer_sizes,
-        "seed": 0
+        "seed": 0,
     }
-    estimator = GFDLClassifier
+    if estimator is GFDLClassifier:
+        params["direct_links"] = direct_links
+    else:
+        params["voting"] = "soft"
 
     predictions = []
     for X, dispatch in [(X_np, False), (X_xp, True)]:

@@ -5,9 +5,8 @@ Estimators for gradient free deep learning.
 from itertools import pairwise
 
 import numpy as np
-import scipy
-from scipy.special import logsumexp
 from scipy.stats import mode
+from sklearn import get_config
 from sklearn.base import (
     BaseEstimator,
     ClassifierMixin,
@@ -15,9 +14,11 @@ from sklearn.base import (
     RegressorMixin,
 )
 from sklearn.linear_model import Ridge
-from sklearn.preprocessing import LabelBinarizer, OneHotEncoder
+from sklearn.preprocessing import LabelBinarizer
 from sklearn.utils import column_or_1d
 from sklearn.utils._array_api import (
+    _is_numpy_namespace,
+    _max_precision_float_dtype,
     check_same_namespace,
     get_namespace,
     get_namespace_and_device,
@@ -29,6 +30,38 @@ from sklearn.utils.validation import check_is_fitted, validate_data
 
 from gfdl.activations import resolve_activation, softmax
 from gfdl.weights import resolve_weight
+
+
+def _check_coeffs_namespace(X, coeffs, estimator, method):
+    """Like ``check_same_namespace``, but for a list-of-arrays fitted attribute."""
+    if not get_config()["array_api_dispatch"]:
+        return
+    a_xp, _, a_device = get_namespace_and_device(*coeffs)
+    X_xp, _, X_device = get_namespace_and_device(X)
+    if X_xp == a_xp and X_device == a_device:
+        return
+    if _is_numpy_namespace(a_xp) and _is_numpy_namespace(X_xp):
+        return
+    raise ValueError(
+        f"Inputs passed to {estimator.__class__.__name__}.{method}() must use "
+        "the same namespace and the same device as those passed to fit()."
+    )
+
+
+def _check_coeffs_namespace(X, coeffs, estimator, method):
+    """Like ``check_same_namespace``, but for a list-of-arrays fitted attribute."""
+    if not get_config()["array_api_dispatch"]:
+        return
+    a_xp, _, a_device = get_namespace_and_device(*coeffs)
+    X_xp, _, X_device = get_namespace_and_device(X)
+    if X_xp == a_xp and X_device == a_device:
+        return
+    if _is_numpy_namespace(a_xp) and _is_numpy_namespace(X_xp):
+        return
+    raise ValueError(
+        f"Inputs passed to {estimator.__class__.__name__}.{method}() must use "
+        "the same namespace and the same device as those passed to fit()."
+    )
 
 
 class _BaseGFDL(BaseEstimator):
@@ -611,10 +644,25 @@ class EnsembleGFDL(_BaseGFDL):
         self.reg_alpha = reg_alpha
         self.rtol = rtol
 
+    def __sklearn_tags__(self):
+        # Fetch default tags or construct them
+        tags = super().__sklearn_tags__()
+        tags.array_api_support = True
+        return tags
+
     def get_generator(self, seed):
         return np.random.default_rng(seed)
 
     def fit(self, X, Y):
+        xp, _, device = get_namespace_and_device(X)
+        if not xp.isdtype(X.dtype, "real floating"):
+            default_float_dtype = _max_precision_float_dtype(xp, device)
+            X = xp.astype(X, default_float_dtype)
+        Y = xp.astype(
+            move_to(Y, xp=xp, device=device),
+            X.dtype,
+            copy=False,
+        )
 
         if self.reg_alpha is not None and self.reg_alpha < 0.0:
             raise ValueError("Negative reg_alpha. Expected range : None or [0.0, inf).")
@@ -629,7 +677,7 @@ class EnsembleGFDL(_BaseGFDL):
             H = self._activation_fn(Z)
             # design matrix shape: (n_samples, n_hidden_layer_i+n_features)
             # or (n_samples, n_hidden_final)
-            D = np.hstack((H, X))
+            D = xp.concat([H, X], axis=1)
 
             # beta shape: (n_hidden_final+n_features, n_classes-1)
             # or (n_hidden_final, n_classes-1)
@@ -637,9 +685,12 @@ class EnsembleGFDL(_BaseGFDL):
             # If reg_alpha is None, use direct solve using
             # MoorePenrose Pseudo-Inverse, otherwise use ridge regularized form.
             if self.reg_alpha is None:
-                coeff = np.linalg.pinv(D, rtol=self.rtol) @ Y
+                coeff = xp.linalg.pinv(D, rtol=self.rtol) @ Y
             else:
-                ridge = Ridge(alpha=self.reg_alpha, fit_intercept=False)
+                ridge = Ridge(alpha=self.reg_alpha,
+                              fit_intercept=False,
+                              solver="svd",
+                              )
                 ridge.fit(D, Y)
                 coeff = ridge.coef_.T
             self.coeffs_.append(coeff)
@@ -647,6 +698,15 @@ class EnsembleGFDL(_BaseGFDL):
         return self
 
     def partial_fit(self, X, Y):
+        xp, _, device = get_namespace_and_device(X)
+        if not xp.isdtype(X.dtype, "real floating"):
+            default_float_dtype = _max_precision_float_dtype(xp, device)
+            X = xp.astype(X, default_float_dtype)
+        Y = xp.astype(
+            move_to(Y, xp=xp, device=device),
+            X.dtype,
+            copy=False,
+        )
 
         if self.reg_alpha is not None and self.reg_alpha < 0.0:
             raise ValueError("Negative reg_alpha. Expected range : None or [0.0, inf).")
@@ -666,11 +726,15 @@ class EnsembleGFDL(_BaseGFDL):
             H = self._activation_fn(Z)
             # design matrix shape: (n_samples, n_hidden_layer_i+n_features)
             # or (n_samples, n_hidden_final)
-            D = np.hstack((H, X))
+            D = xp.concat([H, X], axis=1)
 
             if len(self.As) == i:
-                self.As.append(np.zeros((D.shape[1], D.shape[1])))
-                self.Bs.append(np.zeros((D.shape[1], Y.shape[1])))
+                self.As.append(
+                    xp.zeros((D.shape[1], D.shape[1]), dtype=X.dtype, device=device)
+                )
+                self.Bs.append(
+                    xp.zeros((D.shape[1], Y.shape[1]), dtype=X.dtype, device=device)
+                )
 
             self.As[i] += D.T @ D
             self.Bs[i] += D.T @ Y
@@ -695,18 +759,20 @@ class EnsembleGFDL(_BaseGFDL):
             # = (D.T @ D)^-1 @ D.T @ y
 
             if self.reg_alpha is None:
-                coef_ = np.linalg.pinv(self.As[i], rtol=self.rtol) @ self.Bs[i]
+                coef_ = xp.linalg.pinv(self.As[i], rtol=self.rtol) @ self.Bs[i]
             else:
-                # scipy.linalg.solve(self.A + reg_mat, self.B)
+                # xp.linalg.solve(self.A + reg_mat, self.B)
                 # is equivalent to
                 # ridge = Ridge(
                 #   alpha=self.reg_alpha, fit_intercept=False, solver='cholesky'
                 #   )
                 # ridge.fit(D_all[:current_batch], Y_all[:current_batch])
-                reg_mat = np.eye(
-                    self.As[i].shape[0], dtype=self.As[i].dtype
-                    ) * self.reg_alpha
-                coef_ = scipy.linalg.solve(self.As[i] + reg_mat, self.Bs[i])
+                reg_mat = (
+                        xp.eye(self.As[i].shape[0],
+                               dtype=self.As[i].dtype, device=device)
+                        * self.reg_alpha
+                    )
+                coef_ = xp.linalg.solve(self.As[i] + reg_mat, self.Bs[i])
 
             self.coeffs_.append(coef_)
 
@@ -714,6 +780,11 @@ class EnsembleGFDL(_BaseGFDL):
 
     def _forward(self, X):
         check_is_fitted(self)
+        xp, _, device = get_namespace_and_device(X)
+        if not xp.isdtype(X.dtype, "real floating"):
+            default_float_dtype = _max_precision_float_dtype(xp, device)
+            X = xp.astype(X, default_float_dtype)
+
         outs = []
 
         D = X
@@ -721,7 +792,7 @@ class EnsembleGFDL(_BaseGFDL):
             Z = D @ W.T + b
             H = self._activation_fn(Z)
 
-            D = np.hstack((H, X))
+            D = xp.concat([H, X], axis=1)
 
             out = D @ coeff
             outs.append(out)
@@ -874,13 +945,21 @@ class EnsembleGFDLClassifier(ClassifierMixin, EnsembleGFDL):
         xp, _, _ = get_namespace_and_device(X)
         X, Y = validate_data(self, X, y,
                              dtype=[xp.float64, xp.float32])
-        self.classes_ = unique_labels(Y)
 
-        # onehot y
-        # (this is necessary for everything beyond binary classification)
-        self.enc_ = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
-        # shape: (n_samples, n_classes-1)
-        Y = self.enc_.fit_transform(Y.reshape(-1, 1))
+        Y = column_or_1d(Y, warn=True)
+        check_classification_targets(Y)
+
+        self.enc_ = LabelBinarizer(sparse_output=False)
+        Y = self.enc_.fit_transform(Y)
+        self.classes_ = self.enc_.classes_
+
+        # Preserve two columns for binary classification.
+        if self.classes_.shape[0] == 2:
+            xp_y, _ = get_namespace(Y)
+            Y = xp_y.concat((1 - Y, Y), axis=1)
+
+        if self.classes_.shape[0] < 2:
+            raise ValueError("y must contain more than 1 class.")
 
         # call base fit method
         super().fit(X, Y)
@@ -928,7 +1007,7 @@ class EnsembleGFDLClassifier(ClassifierMixin, EnsembleGFDL):
         ``Ridge()`` as we do in full fit. In ``partial_fit()`` we never have access to
         the full design matrix, we only persist the aggregate quantities
         ``D.T @ D``, ``D.T @ y``. Instead, for the regularized case, we directly solve
-        the system using ``scipy.linalg.solve(A + reg_mat, B)``, which is mathematically
+        the system using ``xp.linalg.solve(A + reg_mat, B)``, which is mathematically
         equivalent to scikit-learn's ``Ridge(solver='cholesky')``.
 
         One other difference between full fit and partial fit arises in the direct
@@ -946,19 +1025,30 @@ class EnsembleGFDLClassifier(ClassifierMixin, EnsembleGFDL):
         if not hasattr(self, "classes_"):
             if classes is None:
                 raise TypeError("Classes must not be None for first partial_fit call")
-            self.classes_ = classes
-            self.enc_ = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
-            self.enc_.fit(self.classes_.reshape(-1, 1))
+            xp_y, _, device_y_ = get_namespace_and_device(Y)
+            classes = move_to(classes, xp=xp_y, device=device_y_)
+            self.enc_ = LabelBinarizer(sparse_output=False).fit(classes)
+            self.classes_ = self.enc_.classes_
+            if self.classes_.shape[0] < 2:
+                raise ValueError("classes must contain more than 1 class")
 
-        if not set(np.unique(Y)) <= set(self.classes_):
+        # Check membership without Python sets or converting labels to NumPy.
+        xp_y, _, device_y = get_namespace_and_device(self.classes_)
+        Y = move_to(Y, xp=xp_y, device=device_y)
+        matches = xp_y.expand_dims(Y, axis=1) == xp_y.expand_dims(
+            self.classes_, axis=0
+        )
+        if not xp_y.all(xp_y.any(matches, axis=1)):
             raise ValueError(
-                f"Expected only labels in classes_ = {list(self.classes_)!r}, "
-                f"but got {unique_labels(Y)!r}."
+                f"Expected only labels in classes_ = {self.classes_!r},"
+                f"but got {unique_labels(y)!r}."
             )
-
         Y = self.enc_.transform(Y.reshape(-1, 1))
 
-        # call base fit method
+        # Preserve two output columns for binary classification.
+        if self.classes_.shape[0] == 2:
+            Y = xp_y.concat((1 - Y, Y), axis=1)
+
         super().partial_fit(X, Y)
         return self
 
@@ -987,18 +1077,14 @@ class EnsembleGFDLClassifier(ClassifierMixin, EnsembleGFDL):
           have shape (n_samples, n_classes).
         """
         check_is_fitted(self)
-        xp, _, _ = get_namespace_and_device(X)
-        X = validate_data(self, X, reset=False,
-                          dtype=[xp.float64, xp.float32])
+        _check_coeffs_namespace(X, self.coeffs_, self, "predict_proba")
+        X = validate_data(self, X, reset=False)
 
         outs = self._forward(X)
-        probs = []
+        xp, _, _device = get_namespace_and_device(self.coeffs_[0])
+        probs = [softmax(out) for out in outs]
 
-        for out in outs:
-            p = np.exp(out - logsumexp(out, axis=1, keepdims=True))
-            probs.append(p)
-
-        return np.mean(probs, axis=0)
+        return xp.mean(xp.stack(probs, axis=0), axis=0)
 
     def predict(self, X):
         """
@@ -1015,22 +1101,24 @@ class EnsembleGFDLClassifier(ClassifierMixin, EnsembleGFDL):
           The predicted classes, with shape (n_samples,) or (n_samples, n_outputs).
         """
         check_is_fitted(self)
-        xp, _, _ = get_namespace_and_device(X)
-        X = validate_data(self, X, reset=False,
-                          dtype=[xp.float64, xp.float32])
+        _check_coeffs_namespace(X, self.coeffs_, self, "predict")
+        X = validate_data(self, X, reset=False)
+
+        xp, _, device = get_namespace_and_device(self.coeffs_[0])
+        classes = move_to(self.classes_, xp=xp, device=device)
 
         if self.voting == "soft":
             P = self.predict_proba(X)
-            return self.classes_[np.argmax(P, axis=1)]
+            return classes[xp.argmax(P, axis=1)]
 
         outs = self._forward(X)
         votes = []
 
         for out in outs:
-            p = np.exp(out - logsumexp(out, axis=1, keepdims=True))
-            votes.append(self.classes_[np.argmax(p, axis=1)])
+            p = softmax(out)
+            votes.append(classes[xp.argmax(p, axis=1)])
 
-        votes = np.stack(votes, axis=1)
+        votes = xp.stack(votes, axis=1)
         m = mode(votes, axis=1, keepdims=False)
         return m.mode
 
@@ -1238,7 +1326,7 @@ class GFDLRegressor(RegressorMixin, MultiOutputMixin, GFDL):
         ``Ridge()`` as we do in full fit. In ``partial_fit()`` we never have access to
         the full design matrix, we only persist the aggregate quantities
         ``D.T @ D``, ``D.T @ y``. Instead, for the regularized case, we directly solve
-        the system using ``scipy.linalg.solve(A + reg_mat, B)``, which is mathematically
+        the system using ``xp.linalg.solve(A + reg_mat, B)``, which is mathematically
         equivalent to scikit-learn's ``Ridge(solver='cholesky')``.
 
         One other difference between full fit and partial fit arises in the direct
