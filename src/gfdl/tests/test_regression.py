@@ -322,14 +322,14 @@ def test_preserve_class_inputs():
     yield_namespace_device_dtype_combinations(),
 )
 def test_xp_regressor_fit(hidden_layer_sizes,
-                            direct_links,
-                            activation,
-                            weight_scheme,
-                            reg_alpha,
-                            array_namespace,
-                            device_name,
-                            dtype_name,
-                            ):
+                          direct_links,
+                          activation,
+                          weight_scheme,
+                          reg_alpha,
+                          array_namespace,
+                          device_name,
+                          dtype_name,
+                          ):
     # Custom make_regression()-based NumPy and array API matching
     # This test is closely based on `_check_array_api_core` from sklearn.
     # Here, we have better control of `atol`, `rtol`, and simulating data.
@@ -352,7 +352,8 @@ def test_xp_regressor_fit(hidden_layer_sizes,
         activation=activation,
         weight_scheme=weight_scheme,
         direct_links=direct_links,
-        seed=0,)
+        seed=0,
+    )
     with config_context(array_api_dispatch=False):
         est.fit(X, y)
 
@@ -399,11 +400,11 @@ def test_xp_regressor_fit(hidden_layer_sizes,
     yield_namespace_device_dtype_combinations(),
 )
 def test_xp_regressor_partial_fit(hidden_layer_sizes,
-                                    reg_alpha,
-                                    array_namespace,
-                                    device_name,
-                                    dtype_name,
-                                    ):
+                                  reg_alpha,
+                                  array_namespace,
+                                  device_name,
+                                  dtype_name,
+                                  ):
 
     atol = _atol_for_type(dtype_name) * 10
     batch = 2
